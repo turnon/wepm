@@ -44,6 +44,7 @@ DEFAULT_MODEL = (
     else "tencent/WePocketModel1.0-4B"
 )
 DEFAULT_PROMPT = "请用一句话介绍你自己。"
+DEFAULT_EMBED_DIM = 2048
 VERSION = "0.1.0"
 MAX_NEW_TOKENS = 512
 MAX_BODY_BYTES = 96 * 1024 * 1024
@@ -402,6 +403,53 @@ def resolve_num_predict(options) -> int:
     return min(value, MAX_NEW_TOKENS)
 
 
+def parse_embed_input(value) -> list[tuple[str, str]]:
+    """Normalize Ollama's ``input`` field into ordered (kind, value) items."""
+    if isinstance(value, str):
+        return [("text", value)]
+    if isinstance(value, dict):
+        value = [value]
+    if not isinstance(value, list) or not value:
+        raise ApiError("input must be a nonempty string, image, or array")
+    items = []
+    for item in value:
+        if isinstance(item, str):
+            items.append(("text", item))
+        elif isinstance(item, dict) and isinstance(item.get("image"), str):
+            items.append(("image", item["image"]))
+        else:
+            raise ApiError('input items must be strings or {"image": <base64>} objects')
+    return items
+
+
+def resolve_embed_dim(payload: dict) -> int:
+    """Pick the MRL dimension to return (default: the full 2048)."""
+    value = payload.get("dimensions")
+    if value is None and isinstance(payload.get("options"), dict):
+        value = payload["options"].get("dim")
+    if value is None:
+        return DEFAULT_EMBED_DIM
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ApiError("dimensions must be an integer")
+    return value
+
+
+def embed_items(runtime, items: list[tuple[str, str]], dim: int) -> list[list[float]]:
+    """Embed parsed input items one by one, preserving their order."""
+    allowed = set(runtime.task.embedding_mrl_dims)
+    if dim not in allowed:
+        raise ApiError(f"dimensions must be one of {sorted(allowed)}")
+    vectors = []
+    for kind, value in items:
+        if kind == "text":
+            content = [{"type": "text", "text": value}]
+        else:
+            content = [{"type": "image", "bytes": decode_image(value)}]
+        result = runtime.embed(content, dims=[dim])
+        vectors.append(result["embeddings"][str(dim)])
+    return vectors
+
+
 class WePMHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = f"WePM/{VERSION}"
@@ -500,6 +548,8 @@ class WePMHandler(BaseHTTPRequestHandler):
             payload = self.read_json()
             if path == "/api/generate":
                 self.handle_generate(payload)
+            elif path == "/api/embed":
+                self.handle_embed(payload)
             else:
                 raise ApiError(f"not found: {path}", 404)
         except ApiError as exc:
@@ -655,6 +705,30 @@ class WePMHandler(BaseHTTPRequestHandler):
         else:
             self.send_json(200, response)
 
+    # ----------------------------------------------------------------- embed
+    def handle_embed(self, payload: dict) -> None:
+        server = self.server
+        model = payload.get("model") or server.model_name
+        if not isinstance(model, str) or not model.strip():
+            raise ApiError("model must be a nonempty string")
+
+        items = parse_embed_input(payload.get("input"))
+        dim = resolve_embed_dim(payload)
+        started = time.monotonic()
+        vectors = server.engine.run(lambda runtime: embed_items(runtime, items, dim))
+        elapsed = time.monotonic() - started
+
+        self.send_json(
+            200,
+            {
+                "model": model,
+                "embeddings": vectors,
+                "total_duration": int(elapsed * 1e9),
+                "load_duration": 0,
+                "prompt_eval_count": 0,
+            },
+        )
+
 
 class WePMServer(ThreadingHTTPServer):
     daemon_threads = True
@@ -713,7 +787,8 @@ def run_server(args, parser):
         file=sys.stderr,
     )
     print(
-        "Ollama-compatible: POST /api/generate — also GET /api/tags, GET /api/version",
+        "Ollama-compatible: POST /api/generate, POST /api/embed — "
+        "also GET /api/tags, GET /api/version",
         file=sys.stderr,
     )
     try:
@@ -805,7 +880,7 @@ def build_parser() -> argparse.ArgumentParser:
     decision.set_defaults(handler=run_decision)
 
     server = tasks.add_parser(
-        "server", help="serve the Ollama-compatible /api/generate HTTP API"
+        "server", help="serve the Ollama-compatible /api/generate and /api/embed HTTP API"
     )
     add_model_args(server)
     server.add_argument("--host", default="127.0.0.1", help="bind address")
